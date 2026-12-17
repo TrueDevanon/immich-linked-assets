@@ -1,10 +1,115 @@
--- if you update from 2.5.5 and below
-ALTER TABLE linked.tag_helper ADD COLUMN IF NOT EXISTS stack_cluster uuid NULL;
-CREATE INDEX IF NOT EXISTS stack_stack_cluster_idx ON linked.stack (stack_cluster);
+BEGIN;
+-- Fail the upgrade if another session is still holding a required lock.
+SET LOCAL lock_timeout = '5s';
 
--- verison must be 3.0.0 or higher
+-- Immich version must be 3.0.0 or higher
 DO $$ DECLARE val bool; BEGIN SELECT (substring(value->>'releaseVersion' FROM '^v?(\d)')::int >= 3) into val
-FROM system_metadata WHERE key = 'version-check-state'; ASSERT val is true, 'Immich version must be >3'; END $$;
+FROM system_metadata WHERE key = 'version-check-state'; ASSERT val is true, 'Immich version must be 3.0.0 or higher'; END $$;
+
+---- check storage template before restoring the triggers
+
+DO $$
+BEGIN
+	IF EXISTS (
+		select 1 from public.system_metadata where key = 'system-config'
+			and (value -> 'storageTemplate' -> 'enabled')::bool
+	) THEN
+		RAISE EXCEPTION 'Storage Template is not compatible'
+			USING HINT = 'Disable Storage Template in Immich before updating Linked Assets.';
+	END IF;
+END $$;
+
+---- migrate linked face mappings to person groups
+
+DO $$
+DECLARE
+	face_mismatch record;
+BEGIN
+	IF NOT EXISTS (select 1 from pg_attribute where attrelid = 'public.asset_face'::regclass
+		and attname = 'personGroupId' and not attisdropped) THEN
+		RAISE EXCEPTION 'Immich database must be migrated to personGroupId before updating Linked Assets';
+	END IF;
+	-- Keep group membership and face mappings stable until the new triggers are installed.
+	LOCK TABLE linked.asset_face, public.asset_face, public.person, public."user",
+		public.person_group, public.cluster_group_request IN SHARE ROW EXCLUSIVE MODE;
+	IF EXISTS (
+		select 1 from linked.album as la
+		join public."user" as u on u.id = la.owner_id
+		join public."user" as uu on uu."clusterGroupId" = u."clusterGroupId" and uu.id != u.id
+	) THEN
+		RAISE EXCEPTION 'Linked asset users must have separate Immich cluster groups';
+	END IF;
+	IF EXISTS (
+		select 1 from linked.album as la
+		join public."user" as u on u.id = la.owner_id
+		join public.cluster_group_request as cgr on cgr."userId" = u.id or cgr."clusterGroupId" = u."clusterGroupId"
+	) THEN
+		RAISE EXCEPTION 'Resolve pending Immich cluster group invitations for linked asset users before updating';
+	END IF;
+	-- Older triggers could leave a mapping after Immich deleted the face.
+	delete from linked.asset_face as laf
+	where not exists (select 1 from public.asset_face as af where af.id = laf.id);
+
+	select laf.id, laf.asset_id, laf.owner_id, af."assetId" as immich_asset_id,
+		af."personGroupId" as immich_person_group_id,
+		case
+			when af."assetId" is distinct from laf.asset_id then 'face points to a different asset'
+			when pa.id is null then 'asset is missing or belongs to a different account'
+			else 'person group has no matching person for this account'
+		end as reason
+	into face_mismatch
+	from linked.asset_face as laf
+	join public.asset_face as af on af.id = laf.id
+	left join public.asset as pa on pa.id = af."assetId" and pa."ownerId" = laf.owner_id
+	left join public."user" as u on u.id = laf.owner_id
+	left join public.person_group as pg on pg.id = af."personGroupId" and pg."clusterGroupId" = u."clusterGroupId"
+	left join public.person as p on p."ownerId" = laf.owner_id and p."personGroupId" = pg.id
+	where af."assetId" is distinct from laf.asset_id
+		or pa.id is null or (af."personGroupId" is not null and p."personGroupId" is null)
+	limit 1;
+	IF FOUND THEN
+		RAISE EXCEPTION 'Linked face mappings do not match Immich faces and people'
+			USING DETAIL = format('Face %s: %s. Linked asset %s, account %s. Immich asset %s, person group %s.',
+				face_mismatch.id, face_mismatch.reason, face_mismatch.asset_id, face_mismatch.owner_id,
+				coalesce(face_mismatch.immich_asset_id::text, 'none'),
+				coalesce(face_mismatch.immich_person_group_id::text, 'none')),
+			HINT = 'Check this face in the pre-upgrade backup and confirm the Immich migrations finished. See Updating the Script in README.MD.';
+	END IF;
+	delete from linked.asset as la
+	where la.base_owner is false
+		and not exists (select 1 from public.asset as pa where pa.id = la.id);
+
+	-- Keep the mapping column and store Immich's personGroupId in it.
+	update linked.asset_face as laf
+	set person_id = af."personGroupId"
+	from public.asset_face as af
+	where laf.id = af.id and laf.person_id is distinct from af."personGroupId";
+END $$;
+
+---- index the live references checked before deleting or moving a portrait
+
+CREATE INDEX IF NOT EXISTS linked_person_thumbnail_path_idx ON public.person ("thumbnailPath")
+WHERE "thumbnailPath" <> '';
+
+---- record the thumbnail paths assigned when the addon creates a person copy
+
+CREATE TABLE IF NOT EXISTS linked.borrowed_person_thumbnail (
+	owner_id uuid NOT NULL,
+	person_group_id uuid NOT NULL,
+	thumbnail_path text NOT NULL,
+	PRIMARY KEY (owner_id,person_group_id),
+	FOREIGN KEY (owner_id,person_group_id) REFERENCES public.person ("ownerId","personGroupId") ON UPDATE CASCADE ON DELETE CASCADE
+);
+
+---- queue unlink until the transaction finishes
+
+CREATE TABLE IF NOT EXISTS linked.pending_unlink (
+	asset_id uuid NOT NULL,
+	tag_id uuid NOT NULL,
+	live_photo_id uuid,
+	stack_cluster uuid,
+	PRIMARY KEY (asset_id,tag_id)
+);
 
 ---------------------------------------------------------------------------------------------------------
 ---------------------------------------------------------------------------------------------------------
@@ -13,18 +118,50 @@ FROM system_metadata WHERE key = 'version-check-state'; ASSERT val is true, 'Imm
 ---------------------------------------------------------------------------------------------------------
 
 
+---- find the linked motion video that can be removed with a photo
+
+CREATE OR REPLACE FUNCTION linked.removable_motion_cluster(a_motion_id uuid, a_photo_cluster uuid)
+RETURNS uuid AS $$
+DECLARE
+	motion_cluster uuid;
+BEGIN
+	IF a_motion_id is null THEN
+		RETURN NULL;
+	END IF;
+
+	-- Serialize removal with linking another photo to the same video.
+	perform 1 from public.asset where id = a_motion_id for no key update;
+	select lm.asset_cluster into motion_cluster
+	from linked.asset as lm
+	where lm.id = a_motion_id and lm.base_owner is true
+		and not exists (
+			select 1 from linked.asset as motion
+			join public.asset as photo on photo."livePhotoVideoId" = motion.id
+			left join linked.asset as link on link.id = photo.id
+			where motion.asset_cluster = lm.asset_cluster
+				and link.asset_cluster is distinct from a_photo_cluster
+		);
+	RETURN motion_cluster;
+END;
+$$ LANGUAGE plpgsql;
+
 ---- delete asset recursive
 
 CREATE OR REPLACE FUNCTION linked.delete_linked_asset()
 RETURNS TRIGGER AS $$
 DECLARE
-    a_cluster UUID[];
+	a_cluster uuid;
+	lp_asset_cluster uuid;
+	a_base_owner bool;
 BEGIN
-    IF EXISTS (SELECT 1 FROM linked.asset WHERE id = old.id and base_owner is true) THEN
-		SELECT array_agg(asset_cluster) INTO a_cluster FROM linked.asset WHERE id in (old.id, old."livePhotoVideoId");
+	select asset_cluster, base_owner into a_cluster, a_base_owner from linked.asset where id = old.id;
+	IF a_base_owner is true THEN
+		lp_asset_cluster := linked.removable_motion_cluster(old."livePhotoVideoId",a_cluster);
 		delete from public.asset
-		where id in (select id from linked.asset where asset_cluster = ANY(a_cluster));
-		delete from linked.asset where asset_cluster = ANY(a_cluster);
+		where id in (select id from linked.asset where asset_cluster in (a_cluster,lp_asset_cluster));
+		delete from linked.asset where asset_cluster in (a_cluster,lp_asset_cluster);
+	ELSIF a_base_owner is false THEN
+		delete from linked.asset where id = old.id;
 	END IF;
     RETURN NULL;
 END;
@@ -37,6 +174,85 @@ on public.asset for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.delete_linked_asset();
 
+---- remove mappings for deleted faces
+
+CREATE OR REPLACE FUNCTION linked.delete_linked_asset_face()
+RETURNS TRIGGER AS $$
+BEGIN
+	-- Immich 3.4.x issues this statement before rebuilding the Face Detection queue.
+	IF pg_trigger_depth() = 1 AND current_query() = 'delete from "asset_face" where "asset_face"."sourceType" = $1'
+		AND EXISTS (select 1 from linked.asset_face as laf join old_faces as af on af.id = laf.id)
+	THEN
+		RAISE EXCEPTION 'Face Detection Reset would delete faces managed by Linked Assets'
+			USING HINT = 'Run the Missing face detection job instead.';
+	END IF;
+	delete from linked.asset_face as laf using old_faces as af where laf.id = af.id;
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+---- create trigger_delete_linked_asset_face
+
+-- Remove all mappings from this DELETE in one query.
+create OR REPLACE trigger trigger_delete_linked_asset_face after delete
+on public.asset_face referencing old table as old_faces for each statement
+execute function linked.delete_linked_asset_face();
+
+---- delete a person without returning a thumbnail another person still uses
+
+CREATE OR REPLACE FUNCTION linked.delete_person_with_shared_thumbnail()
+RETURNS TRIGGER AS $$
+BEGIN
+	-- Serialize concurrent deletes of people who reference the same JPEG.
+	perform pg_advisory_xact_lock(hashtextextended('linked.person.thumbnail:' || old."thumbnailPath", 0));
+	IF NOT EXISTS (
+		select 1 from public.person as p
+		where p."thumbnailPath" <> '' and p."thumbnailPath" = old."thumbnailPath"
+			and (p."ownerId",p."personGroupId") <> (old."ownerId",old."personGroupId")
+	) THEN
+		RETURN OLD;
+	END IF;
+
+	delete from public.person where ("ownerId","personGroupId") = (old."ownerId",old."personGroupId");
+	-- Immich unlinks only the paths returned by its outer DELETE.
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+---- intercept the outer DELETE only, so the nested DELETE can run native triggers
+
+create OR REPLACE trigger trigger_delete_person_with_shared_thumbnail before delete
+on public.person for each row
+WHEN (pg_trigger_depth() = 0 and old."thumbnailPath" <> '')
+execute function linked.delete_person_with_shared_thumbnail();
+
+---- protect shared person thumbnails from Immich's File Migration job
+
+CREATE OR REPLACE FUNCTION linked.check_shared_person_thumbnail_move()
+RETURNS TRIGGER AS $$
+BEGIN
+	-- Cloning locks the source person while it records the borrowed path.
+	perform 1 from public.person as p
+	where p."thumbnailPath" <> '' and p."thumbnailPath" = new."oldPath"
+	for no key update;
+	-- Re-read the references after the lock so completed clones are visible.
+	IF (
+		select count(*) from public.person as p
+		where p."thumbnailPath" <> '' and p."thumbnailPath" = new."oldPath"
+	) > 1 THEN
+		RAISE EXCEPTION 'Immich cannot move a thumbnail used by multiple people: %', new."oldPath";
+	END IF;
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+---- check the move record before Immich renames or resumes moving the file
+
+create OR REPLACE trigger trigger_check_shared_person_thumbnail_move before insert or update
+on public.move_history for each row
+WHEN (new."pathType" = 'face' and new."oldPath" <> new."newPath")
+execute function linked.check_shared_person_thumbnail_move();
+
 -- delete asset from album
 
 CREATE OR REPLACE FUNCTION linked.delete_from_album()
@@ -45,14 +261,16 @@ DECLARE
     a_asset_cluster UUID;
 	a_album_cluster UUID;
 BEGIN
-	IF EXISTS (SELECT 1 FROM linked.asset WHERE id = old."assetId" and base_owner is true) THEN
-		select asset_cluster into a_asset_cluster from linked.asset where id = old."assetId";
-		select shared_album_cluster into a_album_cluster from linked.shared_album where id = old."albumId";
+	select asset_cluster into a_asset_cluster from linked.asset where id = old."assetId" and base_owner is true;
+	IF NOT FOUND THEN
+		RETURN NULL;
+	END IF;
+
+	select shared_album_cluster into a_album_cluster from linked.shared_album where id = old."albumId";
+	IF FOUND THEN
 		delete from public.album_asset
 		where "assetId" in (select id from linked.asset where asset_cluster = a_asset_cluster)
 		and "albumId" in (select id from linked.shared_album where shared_album_cluster = a_album_cluster);
-	else
-		delete from public.album_asset where "albumId" = old."albumId" and "assetId" = old."assetId";
 	END IF;
 	RETURN NULL;
 END;
@@ -60,7 +278,7 @@ $$ LANGUAGE plpgsql;
 
 ---- create trigger for shared album asset
 
-create OR REPLACE trigger trigger_delete_from_album before delete
+create OR REPLACE trigger trigger_delete_from_album after delete
 on public.album_asset for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.delete_from_album();
@@ -92,109 +310,179 @@ on public.tag for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.delete_linked_tag();
 
----- delete asset tag
+---- remove obsolete objects from older addon versions
 
-CREATE OR REPLACE FUNCTION linked.delete_asset_tag()
-RETURNS TRIGGER AS $$
+drop trigger if exists trigger_delete_asset_tag on public.tag_asset;
+drop trigger if exists trigger_link_asset_face on public.asset_face;
+drop trigger if exists trigger_link_new_asset on public.asset_job_status;
+drop trigger if exists triger_link_new_asset_exif on linked.asset;
+drop trigger if exists triger_link_new_asset_file on linked.asset;
+drop trigger if exists triger_link_new_smart_search on linked.asset;
+drop table if exists linked.tag_helper;
+drop table if exists linked.person;
+drop function if exists linked.delete_asset_tag();
+drop function if exists linked.link_asset_face();
+
+---- remove recipient copies and repair their stacks
+
+CREATE OR REPLACE FUNCTION linked.remove_asset_copies(a_source_id uuid, saved_live_photo_video_id uuid, saved_stack_cluster uuid)
+RETURNS void AS $$
 DECLARE
 	a_asset_cluster uuid;
+	lp_asset_cluster uuid;
+	source_motion_id uuid;
+	source_asset_id uuid;
+	source_stack_id uuid;
+	source_stack_cluster uuid;
+	remaining_asset_cluster uuid;
 BEGIN
-	IF new.status = true THEN
-		IF exists (select 1 from linked.album as a where a.tag_id = new.tag_id) THEN
-			IF new.base_owner is true THEN
-				IF new.stack_cluster is not null THEN
-					select la.asset_cluster into a_asset_cluster
-			        from linked.asset la
-			        inner join public.asset pa using (id)
-			        inner join linked.stack ls on pa."stackId" = ls.id
-			        where ls.stack_cluster = new.stack_cluster and la.asset_cluster != new.asset_cluster
-						and la.base_owner is true LIMIT 1;
-					IF a_asset_cluster is not null THEN
-						UPDATE public.stack ps
-						set "primaryAssetId" = (select la.id 
-							from linked.asset la 
-							where la.asset_cluster = a_asset_cluster 
-							and la.owner_id = ps."ownerId" LIMIT 1)
-						where ps.id in (select id from linked.stack where stack_cluster = new.stack_cluster 
-							and base_owner is false);
-					ELSE
-						delete from public.stack 
-						where id in (select id from linked.stack where stack_cluster = new.stack_cluster 
-							and base_owner is false);
-						delete from linked.stack where stack_cluster = new.stack_cluster;
-					END IF;
-				END IF;
-				delete from public.asset
-				where id in (select id from linked.asset where asset_cluster in (new.asset_cluster,new.lp_asset_cluster) 
-					and base_owner is false);
-				delete from linked.asset
-				where id in (select id from linked.asset where asset_cluster in (new.asset_cluster,new.lp_asset_cluster));
-				delete from linked.tag_helper where asset_cluster = new.asset_cluster and tag_cluster = new.tag_cluster;
-			END IF;
-			RETURN NULL;
+	-- Use the original's current Live Photo reference while the asset exists, including NULL.
+	select la.asset_cluster, case when pa.id is null then saved_live_photo_video_id else pa."livePhotoVideoId" end,
+		pa.id, pa."stackId"
+	into a_asset_cluster, source_motion_id, source_asset_id, source_stack_id
+	from linked.asset as la
+	left join public.asset as pa on pa.id = la.id
+	where la.id = a_source_id and la.base_owner is true;
+	IF NOT FOUND THEN
+		RETURN;
+	END IF;
+	lp_asset_cluster := linked.removable_motion_cluster(source_motion_id,a_asset_cluster);
+
+	-- A cascade can remove the original before this deferred trigger runs.
+	IF source_asset_id is null THEN
+		select id into source_stack_id from linked.stack where stack_cluster = saved_stack_cluster and base_owner is true;
+	END IF;
+	IF source_stack_id is not null THEN
+		-- Serialize primary asset selection when unlinking members of the same stack.
+		perform 1 from public.stack where id = source_stack_id for no key update;
+		-- Read the mapping after any preceding unlink releases the lock.
+		select stack_cluster into source_stack_cluster from linked.stack where id = source_stack_id;
+	ELSIF source_asset_id is null THEN
+		source_stack_cluster := saved_stack_cluster;
+	END IF;
+
+	-- Repair the copied stacks before deleting the asset that may be their primary.
+	IF source_stack_cluster is not null THEN
+		select la.asset_cluster into remaining_asset_cluster
+		from linked.asset as la
+		join public.asset as pa using (id)
+		join linked.stack as ls on pa."stackId" = ls.id
+		where ls.stack_cluster = source_stack_cluster and la.asset_cluster != a_asset_cluster
+			and la.asset_cluster is distinct from lp_asset_cluster and la.base_owner is true LIMIT 1;
+		-- Each copied stack needs a primary asset owned by its recipient.
+		IF remaining_asset_cluster is not null THEN
+			update public.stack as ps
+			set "primaryAssetId" = (select id from linked.asset where asset_cluster = remaining_asset_cluster
+				and owner_id = ps."ownerId")
+			where ps.id in (select id from linked.stack where stack_cluster = source_stack_cluster and base_owner is false);
+		ELSE
+			-- After the last linked member leaves, remove the copied stacks and their mappings.
+			delete from public.stack
+			where id in (select id from linked.stack where stack_cluster = source_stack_cluster and base_owner is false);
+			delete from linked.stack where stack_cluster = source_stack_cluster;
 		END IF;
-		delete from public.tag_asset
-		where "tagId" in (select id from linked.tag where tag_cluster = new.tag_cluster)
-		and "assetId" in (select id from linked.asset where asset_cluster = new.asset_cluster);
+	END IF;
+	delete from public.asset
+	where id in (select id from linked.asset where asset_cluster in (a_asset_cluster,lp_asset_cluster) and base_owner is false);
+	delete from linked.asset where asset_cluster in (a_asset_cluster,lp_asset_cluster);
+END;
+$$ LANGUAGE plpgsql;
+
+---- unlink asset after tag changes
+
+CREATE OR REPLACE FUNCTION linked.unlink_asset()
+RETURNS TRIGGER AS $$
+DECLARE
+	saved_live_photo_video_id uuid;
+	saved_stack_cluster uuid;
+BEGIN
+	-- Consume the queued row and read its latest fallback values.
+	delete from linked.pending_unlink where asset_id = new.asset_id and tag_id = new.tag_id
+	returning live_photo_id, stack_cluster into saved_live_photo_video_id, saved_stack_cluster;
+
+	-- Immich can delete and reinsert the same tag in one transaction.
+	IF NOT EXISTS (select 1 from public.tag_asset where "assetId" = new.asset_id and "tagId" = new.tag_id) THEN
+		perform linked.remove_asset_copies(new.asset_id,saved_live_photo_video_id,saved_stack_cluster);
 	END IF;
 	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
----- create trigger_delete_asset_tag
+---- create deferred trigger_unlink_asset
 
-create OR REPLACE trigger trigger_delete_asset_tag after update
-on linked.tag_helper for each row
-WHEN (pg_trigger_depth() = 1)
-execute function linked.delete_asset_tag();
+-- Check whether Immich re-added the tag when the transaction finishes.
+-- PostgreSQL requires DROP and CREATE to replace a constraint trigger.
+drop trigger if exists trigger_unlink_asset on linked.pending_unlink;
+create constraint trigger trigger_unlink_asset after insert
+on linked.pending_unlink deferrable initially deferred
+for each row execute function linked.unlink_asset();
 
----- create tag_asset helper table
+---- protect the linked tag on a copy
+
+CREATE OR REPLACE FUNCTION linked.protect_clone_linked_tag()
+RETURNS TRIGGER AS $$
+BEGIN
+	-- Keep the service tag in Immich's next write to the shared XMP.
+	IF EXISTS (
+		select 1 from linked.asset as la
+		join linked.album as al using (album_cluster,owner_id)
+		where la.id = old."assetId" and la.base_owner is false and al.tag_id = old."tagId"
+	) THEN
+		RETURN NULL;
+	END IF;
+	RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+---- create trigger_protect_clone_linked_tag
+
+create OR REPLACE trigger trigger_protect_clone_linked_tag before delete
+on public.tag_asset for each row
+WHEN (pg_trigger_depth() = 0)
+execute function linked.protect_clone_linked_tag();
+
+---- sync tag removal
 
 CREATE OR REPLACE FUNCTION linked.tag_helper_func()
 RETURNS TRIGGER AS $$
 DECLARE
 	a_asset_cluster UUID;
-	lp_asset_cluster UUID;
 	a_tag_cluster UUID;
 	a_base_owner bool;
-	a_stack_cluster UUID;
 BEGIN
-	IF TG_OP = 'INSERT' THEN
-		delete from linked.tag_helper where asset_cluster = (select asset_cluster from linked.asset where id = new."assetId");
+	select base_owner, asset_cluster into a_base_owner, a_asset_cluster
+	from linked.asset where id = old."assetId";
+	IF NOT FOUND THEN
 		RETURN NULL;
 	END IF;
-	IF EXISTS (SELECT 1 FROM linked.tag WHERE id = old."tagId") THEN
-		select base_owner into a_base_owner from linked.asset where id = old."assetId";
-		IF a_base_owner is not null THEN
-			select tag_cluster into a_tag_cluster from linked.tag where id = old."tagId";
-			select asset_cluster into a_asset_cluster from linked.asset where id = old."assetId";
-			IF exists (select 1 from linked.tag_helper where asset_cluster = a_asset_cluster) THEN
-				update linked.tag_helper as th
-				set status = true
-				where th.status is false and th.asset_cluster = a_asset_cluster and th.tag_cluster = a_tag_cluster;
-			ELSE
-				select asset_cluster into lp_asset_cluster from linked.asset 
-					where id = (select "livePhotoVideoId" from public.asset where id = old."assetId");
-				select stack_cluster into a_stack_cluster from public.asset as pa 
-					inner join linked.stack as ls 
-					on pa."stackId" = ls.id where pa.id = old."assetId";
-				--
-				insert into linked.tag_helper (asset_cluster,lp_asset_cluster,tag_cluster,base_owner,tag_id,status,stack_cluster)
-				select a_asset_cluster, lp_asset_cluster, a_tag_cluster, a_base_owner, old."tagId", false, a_stack_cluster;
-				--
-				update linked.tag_helper as th
-				set status = true
-				where th.status is false and th.asset_cluster = a_asset_cluster and th.tag_cluster = a_tag_cluster;
-			END IF;
+	IF EXISTS (select 1 from linked.album where tag_id = old."tagId") THEN
+		IF a_base_owner is true THEN
+			insert into linked.pending_unlink (asset_id,tag_id,live_photo_id,stack_cluster)
+			select pa.id, old."tagId", pa."livePhotoVideoId", ls.stack_cluster
+			from public.asset as pa
+			left join linked.stack as ls on ls.id = pa."stackId"
+			where pa.id = old."assetId"
+				-- Refresh the fallback values if the tag is restored and removed again.
+			on conflict (asset_id,tag_id) do update
+			set live_photo_id = excluded.live_photo_id, stack_cluster = excluded.stack_cluster;
 		END IF;
+		RETURN NULL;
 	END IF;
+
+	select tag_cluster into a_tag_cluster from linked.tag where id = old."tagId";
+	IF NOT FOUND THEN
+		RETURN NULL;
+	END IF;
+	delete from public.tag_asset
+	where "tagId" in (select id from linked.tag where tag_cluster = a_tag_cluster)
+	and "assetId" in (select id from linked.asset where asset_cluster = a_asset_cluster);
 	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 ---- create trigger_tag_helper_func
 
-create OR REPLACE trigger trigger_tag_helper_func after insert or delete
+create OR REPLACE trigger trigger_tag_helper_func after delete
 on public.tag_asset for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.tag_helper_func();
@@ -306,7 +594,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
----- trigger for update tag recursive
+---- trigger for update stack primary asset
 
 create OR REPLACE trigger trigger_update_stack_primary_asset after update
 on public.stack for each row
@@ -407,43 +695,63 @@ RETURNS trigger
 AS $$
 DECLARE
     a_cluster UUID;
+	a_base_owner bool;
 	s_cluster UUID;
+	a_album_cluster uuid;
 BEGIN
-    IF EXISTS (SELECT 1 FROM linked.asset WHERE id = new.id and base_owner is true) THEN
-		IF new.visibility = 'locked' THEN
-			SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new.id;
-			delete from public.asset
-			where id in (select id from linked.asset where asset_cluster = a_cluster and id != new.id);
-		ELSIF new.status = 'trashed' THEN
-			SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new.id;
+	select asset_cluster, base_owner into a_cluster, a_base_owner from linked.asset where id = new.id;
+	IF new.visibility = 'locked' AND a_base_owner is true THEN
+		perform linked.remove_asset_copies(new.id,null,null);
+		RETURN NULL;
+	END IF;
+
+	IF old.visibility = 'locked' AND new.visibility != 'locked' AND a_base_owner is distinct from false THEN
+		select la.album_cluster into a_album_cluster
+		from linked.album as la
+		join public.tag_asset as ta on ta."tagId" = la.tag_id
+		where ta."assetId" = new.id and la.owner_id = new."ownerId"
+		order by (la.album_cluster = (select album_cluster from linked.asset where id = new.id)) desc nulls last,
+			la.album_cluster
+		limit 1;
+		IF FOUND THEN
+			-- Older versions left mappings for removed copies behind when locking.
+			IF a_base_owner is true AND NOT EXISTS (
+				select 1 from linked.asset as la join public.asset as pa on pa.id = la.id
+				where la.asset_cluster = a_cluster and la.base_owner is false
+			) THEN
+				perform linked.remove_asset_copies(new.id,null,null);
+			END IF;
+			perform linked.clone_asset(new.id,a_album_cluster);
+		END IF;
+		RETURN NULL;
+	END IF;
+
+	IF a_base_owner is true THEN
+		IF new.status = 'trashed' THEN
 			update public.asset as a
 			set visibility = 'archive', status = 'active', "deletedAt" = null
 			where id in (select id from linked.asset where asset_cluster = a_cluster and id != new.id);
 		ELSIF old.status = 'trashed' and new.status = 'active' THEN
-			SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new.id;
 			update public.asset as a
 			set visibility = 'timeline', status = 'active', "deletedAt" = null
 			where id in (select id from linked.asset where asset_cluster = a_cluster and id != new.id);
 		ELSIF new.visibility = 'archive' THEN
-			SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new.id;
 			update public.asset as a
 			set visibility = 'archive', "deletedAt" = null
 			where id in (select id from linked.asset where asset_cluster = a_cluster and id != new.id);
 		ELSE
-			SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new.id;
 			IF new."stackId" is not null THEN
 				SELECT stack_cluster INTO s_cluster FROM linked.stack WHERE id = new."stackId";
 			END IF;
 			IF old."stackId" is null and new."stackId" is not null and s_cluster is null THEN
-				with base as (select coalesce(a.asset_cluster,b.asset_cluster) as asset_cluster from public.stack as s
+				with base as (select coalesce(a.asset_cluster,a_cluster) as asset_cluster from public.stack as s
 					left join linked.asset as a on a.id = s."primaryAssetId"
-					left join linked.asset as b on b.id = new.id
 					where s.id = new."stackId"),
 				final_table as (select distinct on (id) a.asset_cluster as stack_cluster, a.id as asset_id, a.owner_id, 
-						a.base_owner, coalesce(pa."stackId",uuid_generate_v4()) as id from linked.album as la
-					left join linked.asset as a on a.asset_cluster in (select asset_cluster from base) and a.owner_id = la.owner_id
-					left join linked.asset as aa on aa.asset_cluster = a_cluster and aa.owner_id = la.owner_id
-					left join public.asset as pa on pa.id = aa.id),
+						a.base_owner, coalesce(pa."stackId",uuid_generate_v4()) as id from linked.asset as a
+					left join linked.asset as aa on aa.asset_cluster = a_cluster and aa.owner_id = a.owner_id
+					left join public.asset as pa on pa.id = aa.id
+					where a.asset_cluster in (select asset_cluster from base)),
 				insert_stack as (INSERT INTO public.stack (id,"primaryAssetId","ownerId")
 					select id,asset_id,owner_id from final_table where base_owner is false
 					ON CONFLICT (id) DO update set "primaryAssetId"=EXCLUDED."primaryAssetId"
@@ -458,12 +766,15 @@ BEGIN
 			"fileCreatedAt" = NEW."fileCreatedAt",
 			"isOffline" = NEW."isOffline",
 			"localDateTime" = NEW."localDateTime",
-			"stackId" = (CASE WHEN s_cluster IS NULL THEN NULL ELSE ls.id end)
-			from linked.stack as ls
-			where (s_cluster IS NULL OR (ls.stack_cluster = s_cluster and ls.owner_id = a."ownerId"))
- 				and a.id in (select id from linked.asset WHERE asset_cluster = a_cluster and id != new.id);
+			"stackId" = ls.id
+			from linked.asset as la
+			left join linked.stack as ls on ls.stack_cluster = s_cluster and ls.owner_id = la.owner_id
+			where a.id = la.id and la.asset_cluster = a_cluster and la.id != new.id
+				and (s_cluster is null or ls.id is not null)
+				and (a."fileModifiedAt",a."fileCreatedAt",a."isOffline",a."localDateTime",a."stackId")
+					is distinct from (new."fileModifiedAt",new."fileCreatedAt",new."isOffline",new."localDateTime",ls.id);
 		END IF;
-	ELSIF EXISTS (SELECT 1 FROM linked.asset WHERE id = new.id and base_owner is false and new.status = 'trashed') THEN
+	ELSIF a_base_owner is false and new.status = 'trashed' THEN
 		update public.asset as a
 		set visibility = 'archive', status = 'active', "deletedAt" = null
 		where id = new.id;
@@ -484,27 +795,27 @@ execute function linked.update_linked_asset();
 CREATE OR REPLACE FUNCTION linked.update_linked_person()
 RETURNS trigger
 AS $$
-DECLARE
-    f_cluster UUID;
 BEGIN
-	IF EXISTS (SELECT 1 FROM linked.asset_face WHERE person_id = new.id and base_owner is true) THEN
-		SELECT face_cluster INTO f_cluster FROM linked.asset_face WHERE person_id = new.id limit 1;
-		update public.person
-		set "name" = new."name",
+	update public.person as p
+	set "name" = new."name",
 		"isHidden" = new."isHidden",
 		"birthDate" = new."birthDate",
 		color = new.color
-		where id in (select person_id from linked.asset_face where face_cluster = f_cluster and person_id != new.id);
-	END IF;
+	from linked.asset_face as laf
+	join linked.asset_face as laf_copy on laf_copy.face_cluster = laf.face_cluster and laf_copy.base_owner is false
+	where laf.person_id = new."personGroupId" and laf.owner_id = new."ownerId" and laf.base_owner is true
+		and p."ownerId" = laf_copy.owner_id and p."personGroupId" = laf_copy.person_id;
 	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 ---- create trigger_update_linked_person
 
-create OR REPLACE trigger trigger_update_linked_person after update
+-- Sync only when at least one of the selected fields changes.
+create OR REPLACE trigger trigger_update_linked_person after update of "name","isHidden","birthDate",color
 on public.person for each row
-WHEN (pg_trigger_depth() = 0)
+WHEN (pg_trigger_depth() = 0 and (old."name",old."isHidden",old."birthDate",old.color)
+	is distinct from (new."name",new."isHidden",new."birthDate",new.color))
 execute function linked.update_linked_person();
 
 ---- create update asset_face
@@ -513,20 +824,18 @@ CREATE OR REPLACE FUNCTION linked.sync_asset_face()
 RETURNS trigger
 AS $$
 BEGIN
-	IF EXISTS (SELECT 1 FROM linked.asset_face WHERE person_id = old."personId") and old."personId" != new."personId" THEN
-		update linked.asset_face
-		set person_id = new."personId"
-		where person_id = old."personId";
-	END IF;
+	update linked.asset_face
+	set person_id = new."personGroupId"
+	where id = new.id and person_id is distinct from new."personGroupId";
 	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
----- create trigger_update_linked_person
+---- sync native face reassignments, including the FK clearing a deleted group
 
-create OR REPLACE trigger trigger_sync_asset_face after update
+create OR REPLACE trigger trigger_sync_asset_face after update of "personGroupId"
 on public.asset_face for each row
-WHEN (pg_trigger_depth() = 0)
+WHEN (old."personGroupId" is distinct from new."personGroupId")
 execute function linked.sync_asset_face();
 
 ---- create update asset metadata
@@ -537,9 +846,10 @@ AS $$
 DECLARE
     a_cluster UUID;
 BEGIN
-    IF EXISTS (SELECT 1 FROM linked.asset WHERE id = new."assetId") THEN
-		SELECT asset_cluster INTO a_cluster FROM linked.asset WHERE id = new."assetId";
-		update public.asset_exif
+	select asset_cluster into a_cluster from linked.asset where id = new."assetId";
+	IF FOUND THEN
+		-- A metadata refresh or a tag-only XMP edit can leave the shared EXIF fields identical.
+		update public.asset_exif as ae
 		set orientation = NEW.orientation,
 		"dateTimeOriginal" = new."dateTimeOriginal",
 		"modifyDate" = NEW."modifyDate",
@@ -551,11 +861,18 @@ BEGIN
 		description = NEW.description,
 		"timeZone" = NEW."timeZone",
 		rating = NEW.rating
-		where "assetId" in (select id from linked.asset WHERE asset_cluster = a_cluster and id != new."assetId");
-		--
-		update public.asset 
-		set "fileCreatedAt" = new."dateTimeOriginal"
-		where id in (select id from linked.asset WHERE asset_cluster = a_cluster and id != new."assetId");
+		where ae."assetId" in (select id from linked.asset WHERE asset_cluster = a_cluster and id != new."assetId")
+			and (ae.orientation,ae."dateTimeOriginal",ae."modifyDate",ae.latitude,ae.longitude,ae.city,ae.state,
+				ae.country,ae.description,ae."timeZone",ae.rating)
+			is distinct from (new.orientation,new."dateTimeOriginal",new."modifyDate",new.latitude,new.longitude,
+				new.city,new.state,new.country,new.description,new."timeZone",new.rating);
+		-- Keep the file date until Immich extracts the EXIF date.
+		IF new."dateTimeOriginal" is not null THEN
+			update public.asset
+			set "fileCreatedAt" = new."dateTimeOriginal"
+			where id in (select id from linked.asset WHERE asset_cluster = a_cluster and id != new."assetId")
+				and "fileCreatedAt" is distinct from new."dateTimeOriginal";
+		END IF;
 	END IF;
 	RETURN NULL;
 END;
@@ -568,94 +885,78 @@ on public.asset_exif for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.update_linked_asset_exif();
 
----- create update/create person
+---- reuse or create a person group for each recipient
 
 CREATE OR REPLACE FUNCTION linked.insert_linked_person()
 RETURNS trigger
 AS $$
 DECLARE
-    a_face_cluster UUID;
+	source_person public.person%ROWTYPE;
 BEGIN
-	if new.base_owner is true and new.person_id is not null THEN
-		--- person already in linked database
-		select face_cluster into a_face_cluster from linked.asset_face where face_cluster != new.face_cluster 
-			and person_id = new.person_id limit 1;
-		IF a_face_cluster is not null THEN
-			--- with the person already seen
-			with base as (select af.asset_cluster, af.face_cluster, af.owner_id, af.base_owner, af.asset_id, 
-					af.person_id, af.id from linked.asset_face as af
-				where af.id = new.id),
-			final_asset_face as (
-				select asset_cluster, face_cluster, owner_id, base_owner, asset_id, person_id, id from base
-				union all
-				select b.asset_cluster, b.face_cluster, ls.owner_id, ls.base_owner, ls.id as asset_id, 
-					lsl.person_id as person_id, ls.id from base as b
-				left join linked.asset_face as ls using (asset_cluster,face_cluster)
-				left join linked.asset_face as lsl on lsl.owner_id = ls.owner_id and lsl.face_cluster = a_face_cluster
-				where ls.base_owner is false),
-			update_asset_face as (
-				update public.asset_face as af
-				set "personId" = n.person_id,
-				"deletedAt" = t."deletedAt"
-				FROM final_asset_face m
-				inner JOIN public.asset_face t ON t.id = m.id
-				inner JOIN final_asset_face n ON m.asset_cluster = n.asset_cluster and m.face_cluster = n.face_cluster
-				where m.base_owner is true and n.base_owner is false and n.id = af.id
-				RETURNING 1)
-			update linked.asset_face as af
-			set person_id = faf.person_id
-			from final_asset_face as faf
-			where af.id = faf.id;
-		ELSE
-			--- create person
-			with base as (select af.asset_cluster, af.face_cluster, af.id as face_asset_id, af.owner_id, af.base_owner, 
-					af.asset_id, af.person_id as id from linked.asset_face as af
-				where af.id = new.id),
-			final_person as (
-				select asset_cluster, face_cluster, face_asset_id, owner_id, base_owner, asset_id, id from base
-				union all
-				select b.asset_cluster, b.face_cluster, af.id, af.owner_id, af.base_owner, af.asset_id, uuid_generate_v4() from base as b
-				left join linked.asset_face as af using (asset_cluster,face_cluster)
-				where af.base_owner is false),
-			--- insert into person;
-			joined AS (SELECT
-			    n.id as new_id,
-			    n.owner_id,
-			    coalesce(n.face_asset_id,n.id) as face_asset_id,
-			    to_jsonb(t) AS data
-			  FROM final_person m
-				inner JOIN public.person t ON t.id = m.id
-				inner JOIN final_person n ON m.asset_cluster = n.asset_cluster and m.face_cluster = n.face_cluster
-				where m.base_owner is true and n.base_owner is false),
-			insert_into_person as (
-				INSERT INTO public.person
-				SELECT (jsonb_populate_record(NULL::public.person, data || jsonb_build_object('id', to_jsonb(new_id),
-			  								'ownerId', to_jsonb(owner_id),
-			  								'faceAssetId', to_jsonb(face_asset_id)))).* FROM joined
-				ON CONFLICT (id) DO NOTHING
-				RETURNING 1),
-			--- link face to preson
-			update_face_to_person as (update linked.asset_face as a
-				set person_id = fp.id
-				from final_person as fp
-				where a.id = fp.face_asset_id
-				RETURNING 1)
-			--- update person_id in asset_face
-			update public.asset_face as a
-			set "personId" = fp.id
-			from final_person as fp
-			where a.id = fp.face_asset_id;
-		END IF;
+	-- Serialize new recipient groups for the same source person.
+	select p.* into source_person
+	from public.person as p
+	where p."ownerId" = new.owner_id and p."personGroupId" = new.person_id
+	for no key update;
+	IF NOT FOUND THEN
+		RETURN NULL;
 	END IF;
+	-- Reuse the group mapped by another face only while it still belongs to this recipient.
+	with final_person as (
+		select laf.id as face_id, laf.owner_id, u."clusterGroupId",
+			coalesce(existing.person_id, uuid_generate_v4()) as person_id, existing.person_id is null as create_person
+		from linked.asset_face as laf
+		join public."user" as u on u.id = laf.owner_id
+		left join lateral (
+			select laf_copy.person_id
+			from linked.asset_face as laf_source
+			join linked.asset_face as laf_copy on laf_copy.face_cluster = laf_source.face_cluster and laf_copy.owner_id = laf.owner_id
+			join public.asset_face as af on af.id = laf_copy.id and af."personGroupId" = laf_copy.person_id
+			join public.person as p on p."ownerId" = laf_copy.owner_id and p."personGroupId" = laf_copy.person_id
+			join public.person_group as pg on pg.id = laf_copy.person_id and pg."clusterGroupId" = u."clusterGroupId"
+			where laf_source.owner_id = new.owner_id and laf_source.person_id = new.person_id
+				and laf_source.face_cluster != new.face_cluster
+			order by laf_copy.id limit 1
+		) as existing on true
+		where laf.face_cluster = new.face_cluster and laf.base_owner is false),
+	-- Pass the created group and person through RETURNING before assigning the face.
+	insert_group as (
+		INSERT INTO public.person_group (id,"clusterGroupId")
+		select person_id, "clusterGroupId" from final_person where create_person
+		RETURNING id),
+	insert_person as (
+		INSERT INTO public.person ("ownerId","personGroupId","faceAssetId","thumbnailPath",name,"isHidden","isFavorite","birthDate",color)
+		select fp.owner_id, fp.person_id, fp.face_id,
+			case when exists (select 1 from public.move_history as mh
+				where mh."pathType" = 'face' and mh."oldPath" = source_person."thumbnailPath") then ''
+				else source_person."thumbnailPath" end,
+			source_person.name, source_person."isHidden", source_person."isFavorite", source_person."birthDate", source_person.color
+		from final_person as fp join insert_group as ig on ig.id = fp.person_id
+		RETURNING "ownerId","personGroupId","thumbnailPath"),
+	borrow_thumbnail as (
+		insert into linked.borrowed_person_thumbnail (owner_id,person_group_id,thumbnail_path)
+		select ip."ownerId", ip."personGroupId", ip."thumbnailPath" from insert_person as ip
+		where ip."thumbnailPath" <> ''),
+	update_linked_face as (
+		update linked.asset_face as laf
+		set person_id = fp.person_id
+		from final_person as fp
+		where laf.id = fp.face_id and (not fp.create_person or exists (
+			select 1 from insert_person as ip where ip."ownerId" = fp.owner_id and ip."personGroupId" = fp.person_id))
+		RETURNING laf.id,laf.person_id)
+	update public.asset_face as af
+	set "personGroupId" = ulf.person_id
+	from update_linked_face as ulf
+	where af.id = ulf.id;
 	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 ---- create trigger_insert_linked_person
 
-create OR REPLACE trigger trigger_insert_linked_person after update or insert
+create OR REPLACE trigger trigger_insert_linked_person after insert
 on linked.asset_face for each row
-WHEN (pg_trigger_depth() = 2)
+WHEN (pg_trigger_depth() = 2 and new.base_owner is true and new.person_id is not null)
 execute function linked.insert_linked_person();
 
 
@@ -777,6 +1078,7 @@ BEGIN
 				where "tagId" = new."tagId" and "assetId" = new."assetId")
 			select a.id, lt.id from base as b
 			inner join linked.asset as a using (asset_cluster)
+			inner join public.asset as pa on pa.id = a.id
 			inner join linked.tag as lt on lt.tag_cluster = b.tag_cluster and a.owner_id = lt.owner_id
 			where a.id != new."assetId" and lt.id != new."tagId"
 			on conflict ("assetId","tagId") do nothing;
@@ -816,142 +1118,179 @@ on public.tag_asset for each row
 WHEN (pg_trigger_depth() = 0)
 execute function linked.link_new_tag();
 
----- create new asset
+---- create a linked copy from an original asset
 
+CREATE OR REPLACE FUNCTION linked.clone_asset(a_source_id uuid, a_album_cluster uuid)
+RETURNS void AS $$
+DECLARE
+	a_stack_id uuid;
+	a_stack_cluster uuid;
+	a_livephoto_id uuid;
+	a_livephoto_cluster uuid;
+	a_shared_album_cluster uuid;
+BEGIN
+	-- Serialize sharing with visibility changes on the original.
+	select pa."stackId", ls.stack_cluster, motion.id
+	into a_stack_id, a_stack_cluster, a_livephoto_id from public.asset as pa
+	left join linked.stack as ls on ls.id = pa."stackId"
+	left join public.asset as motion on motion.id = pa."livePhotoVideoId"
+		and motion."ownerId" = pa."ownerId" and motion.visibility != 'locked'
+	where pa.id = a_source_id and pa.visibility != 'locked'
+		and not exists (
+			select 1 from public.asset as still
+			where still."livePhotoVideoId" = pa.id and still."ownerId" = pa."ownerId" and still.visibility = 'locked'
+		)
+	for no key update of pa;
+	IF NOT FOUND OR EXISTS (select 1 from linked.asset where id = a_source_id) THEN
+		RETURN;
+	END IF;
+	IF a_livephoto_id is not null THEN
+		-- Check again after any other photo has finished sharing this video.
+		select id into a_livephoto_id from public.asset
+		where id = a_livephoto_id and visibility != 'locked' for no key update;
+		select asset_cluster into a_livephoto_cluster from linked.asset where id = a_livephoto_id;
+	END IF;
+	--
+	select shared_album_cluster into a_shared_album_cluster from public.album_asset as aa
+	inner join linked.shared_album as a on aa."albumId" = a.id
+	where aa."assetId" = a_source_id;
+	---
+	with existing_motion_copy as (
+		select la.id, la.owner_id
+		from linked.asset as la
+		join public.asset as pa on pa.id = la.id and pa."ownerId" = la.owner_id and pa.visibility != 'locked'
+		where la.asset_cluster = a_livephoto_cluster),
+	asset_filter as (select a_album_cluster as album_cluster, uuid_generate_v4() as asset_cluster,
+		a."ownerId" as owner_id, true as base_owner, "stackId", a.id,
+		(case when id = a_livephoto_id then true else false end) as livephoto
+			from public.asset as a
+			where a.id = a_source_id or (a.id = a_livephoto_id and a_livephoto_cluster is null)),
+	final_table as (select b.album_cluster, a.asset_cluster, b.owner_id,
+		coalesce(aa.base_owner,false) as base_owner,
+		(case when a."stackId" is null then null else coalesce(aa."stackId",ls.id,uuid_generate_v4()) end) as stack_id,
+		coalesce(aa.id,uuid_generate_v4()) as id, a.livephoto from asset_filter as a
+		left join linked.album as b on b.album_cluster = a.album_cluster
+		left join linked.stack as ls on ls.stack_cluster = a_stack_cluster and ls.owner_id = b.owner_id
+		left join asset_filter as aa on b.owner_id = aa.owner_id and aa.asset_cluster = a.asset_cluster),
+	joined AS (SELECT
+		m.id as source_id,
+		n.id as new_id,
+		n.owner_id,
+		coalesce(lp.id, em.id) as livephoto_id
+	    FROM final_table m
+	    left JOIN final_table n ON m.asset_cluster = n.asset_cluster
+		left join final_table lp on lp.owner_id = n.owner_id and lp.livephoto is true and n.livephoto is false
+		left join existing_motion_copy as em on em.owner_id = n.owner_id and n.livephoto is false
+	    where m.base_owner is true and n.base_owner is false),
+	insert_asset as (INSERT INTO public.asset
+		SELECT (jsonb_populate_record(NULL::public.asset, to_jsonb(t) || jsonb_build_object('id', to_jsonb(new_id),
+								'stackId', null,
+								'livePhotoVideoId', to_jsonb(livephoto_id),
+								'duplicateId', null,
+								'ownerId', to_jsonb(owner_id)))).* FROM public.asset as t
+								inner join joined as j on t.id = j.source_id
+		ON CONFLICT (id) DO NOTHING
+		RETURNING 1),
+	insert_keyframe as (INSERT INTO public.asset_keyframe
+		SELECT (jsonb_populate_record(NULL::public.asset_keyframe, to_jsonb(ak) || jsonb_build_object('assetId',j.new_id))).*
+		FROM public.asset_keyframe as ak
+		inner join joined as j on ak."assetId" = j.source_id
+		ON CONFLICT ("assetId") DO NOTHING
+		RETURNING 1),
+	insert_audio as (INSERT INTO public.asset_audio
+		SELECT (jsonb_populate_record(NULL::public.asset_audio, to_jsonb(aa) || jsonb_build_object('assetId',j.new_id))).*
+		FROM public.asset_audio as aa
+		inner join joined as j on aa."assetId" = j.source_id
+		ON CONFLICT ("assetId") DO NOTHING
+		RETURNING 1),
+	insert_video as (INSERT INTO public.asset_video
+		SELECT (jsonb_populate_record(NULL::public.asset_video, to_jsonb(av) || jsonb_build_object('assetId',j.new_id))).*
+		FROM public.asset_video as av
+		inner join joined as j on av."assetId" = j.source_id
+		ON CONFLICT ("assetId") DO NOTHING
+		RETURNING 1),
+	--- insert into linked
+	insert_linked_asset as (insert into linked.asset (album_cluster,asset_cluster,owner_id,base_owner,id)
+		select album_cluster, asset_cluster, owner_id, base_owner, id from final_table
+		on conflict (id) do nothing
+		RETURNING 1),
+	insert_stack as (insert into public.stack (id,"primaryAssetId","ownerId")
+		with aaa as (select la.asset_cluster from final_table as ft
+			inner join public.stack as s on ft.stack_id = s.id
+			inner join linked.asset as la on s."primaryAssetId" = la.id
+			where ft.base_owner is true)
+		select ft.stack_id, coalesce(a.id,ft.id), ft.owner_id from final_table as ft
+		left join linked.asset as a on a.asset_cluster = (select asset_cluster from aaa) and ft.owner_id = a.owner_id
+		where ft.base_owner is false and ft.stack_id is not null
+		on conflict (id) do update set "primaryAssetId" = EXCLUDED."primaryAssetId"
+		RETURNING 1),
+	insert_linked_stack as (insert into linked.stack (stack_cluster,owner_id,base_owner,id)
+		select asset_cluster, owner_id, base_owner, stack_id from final_table
+		where stack_id is not null
+		on conflict (id) do nothing
+		RETURNING 1),
+	insert_album_asset as (INSERT INTO public.album_asset ("albumId","assetId")
+		select sa.id, ft.id from linked.shared_album as sa
+		inner join final_table as ft using(owner_id)
+		where ft.base_owner is false and sa.shared_album_cluster = a_shared_album_cluster and sa.id is not null
+		on conflict ("albumId","assetId") do nothing
+		RETURNING 1),
+	joined_asset_edit as (SELECT
+		uuid_generate_v4() as new_id,
+		n.id as asset_id,
+	    to_jsonb(t) AS data
+	    FROM final_table m
+	    left JOIN public.asset_edit t ON t."assetId" = m.id
+	    left JOIN final_table n ON m.asset_cluster = n.asset_cluster
+	    where m.base_owner is true and n.base_owner is false and t.id is not null),
+	insert_asset_edit as (INSERT INTO public.asset_edit
+		SELECT (jsonb_populate_record(NULL::public.asset_edit, data || jsonb_build_object('id', to_jsonb(new_id),
+								'assetId', to_jsonb(asset_id)))).* FROM joined_asset_edit
+		ON conflict ("assetId","sequence") do nothing
+		RETURNING 1)
+	--- insert new tag_asset
+	INSERT INTO public.tag_asset ("assetId","tagId")
+	with base as (select lt.tag_cluster from final_table as ft
+		left join public.user as u on ft.owner_id = u.id
+		left join linked.tag as lt on ft.owner_id = lt.owner_id and u.name = lt.value
+		where ft.base_owner is true )
+	select ft.id, t.id from final_table as ft
+	left join linked.tag as t on t.tag_cluster in (select tag_cluster from base) and ft.owner_id = t.owner_id
+	where t.id is not null
+	union all
+	select ft.id,al.tag_id from final_table as ft
+	left join linked.album al using (album_cluster,owner_id)
+	on conflict ("assetId","tagId") do nothing;
+
+	-- Assign each clone to its owner's stack once both rows are visible.
+	IF a_stack_id is not null or a_livephoto_id is not null THEN
+		update public.asset as pa_copy
+		set "stackId" = ls_copy.id
+		from linked.asset as la
+		join linked.asset as la_copy using (asset_cluster)
+		join public.asset as pa on pa.id = la.id
+		join linked.stack as ls on ls.id = pa."stackId"
+		join linked.stack as ls_copy on ls_copy.stack_cluster = ls.stack_cluster
+			and ls_copy.owner_id = la_copy.owner_id
+		where la.id in (a_source_id,a_livephoto_id) and la_copy.base_owner is false
+			and pa_copy.id = la_copy.id;
+	END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+---- link an asset when its sharing tag is added
+
+-- Translate the tag event into a clone request. Leaving Locked Folder also calls clone_asset.
 CREATE OR REPLACE FUNCTION linked.link_new_asset()
 RETURNS TRIGGER AS $$
 DECLARE
 	a_album_cluster uuid;
-	a_stack_cluster uuid;
-	a_livephoto_id uuid;
-	a_shared_album_cluster uuid;
 BEGIN
-    IF EXISTS (SELECT 1 FROM linked.album WHERE tag_id = new."tagId") THEN
-		IF NOT EXISTS (SELECT 1 FROM linked.asset WHERE id = new."assetId") THEN
-		--- if asset should be linked
-			SELECT a.album_cluster
-	        INTO a_album_cluster
-	        FROM linked.album a
-	        WHERE a.tag_id = new."tagId";
-			--
-			select ls.stack_cluster into a_stack_cluster from public.asset as a
-			inner join linked.stack as ls on ls.id = a."stackId"
-			where a.id = new."assetId";
-			--
-			select "livePhotoVideoId" into a_livephoto_id from public.asset as a where a.id = new."assetId";
-			--
-			select shared_album_cluster into a_shared_album_cluster from public.album_asset as aa
-			inner join linked.shared_album as a on aa."albumId" = a.id
-			where aa."assetId" = new."assetId";
-			---
-			with asset_filter as (select a_album_cluster as album_cluster, uuid_generate_v4() as asset_cluster, 
-				a."ownerId" as owner_id, true as base_owner, "stackId", a.id, 
-				(case when id = a_livephoto_id then true else false end) as livephoto 
-					from public.asset as a where a.id in (NEW."assetId", a_livephoto_id)),
-			final_table as (select b.album_cluster, a.asset_cluster, b.owner_id, 
-				coalesce(aa.base_owner,false) as base_owner, 
-				(case when a."stackId" is null then null else coalesce(aa."stackId",ls.id,uuid_generate_v4()) end) as stack_id, 
-				coalesce(aa.id,uuid_generate_v4()) as id, a.livephoto from asset_filter as a
-				left join linked.album as b on b.album_cluster = a.album_cluster
-				left join linked.stack as ls on ls.stack_cluster = a_stack_cluster and ls.owner_id = b.owner_id
-				left join asset_filter as aa on b.owner_id = aa.owner_id and aa.asset_cluster = a.asset_cluster),
-			joined AS (SELECT 
-				m.id as source_id,
-				n.id as new_id,
-				n.owner_id,
-				lp.id as livephoto_id
-			    FROM final_table m
-			    left JOIN final_table n ON m.asset_cluster = n.asset_cluster
-				left join final_table lp on lp.owner_id = n.owner_id and lp.livephoto is true and n.livephoto is false
-			    where m.base_owner is true and n.base_owner is false),
-			insert_asset as (INSERT INTO public.asset
-				SELECT (jsonb_populate_record(NULL::public.asset, to_jsonb(t) || jsonb_build_object('id', to_jsonb(new_id),
-			  							'stackId', null,
-										'livePhotoVideoId', to_jsonb(livephoto_id),
-										'duplicateId', null,
-			  							'ownerId', to_jsonb(owner_id)))).* FROM public.asset as t 
-										inner join joined as j on t.id = j.source_id
-				ON CONFLICT (id) DO NOTHING
-				RETURNING 1),
-			insert_keyframe as (INSERT INTO public.asset_keyframe
-				SELECT (jsonb_populate_record(NULL::public.asset_keyframe, to_jsonb(ak) || jsonb_build_object('assetId', to_jsonb(j.livephoto_id)))).* 
-				FROM public.asset_keyframe as ak 
-				inner join joined as j on ak."assetId" = j.livephoto_id
-				ON CONFLICT ("assetId") DO NOTHING
-				RETURNING 1),
-			insert_audio as (INSERT INTO public.asset_audio
-				SELECT (jsonb_populate_record(NULL::public.asset_audio, to_jsonb(aa) || jsonb_build_object('assetId', to_jsonb(j.livephoto_id)))).* 
-				FROM public.asset_audio as aa
-				inner join joined as j on j.livephoto_id = aa."assetId"
-				ON CONFLICT ("assetId") DO NOTHING
-				RETURNING 1),
-			insert_video as (INSERT INTO public.asset_video
-				SELECT (jsonb_populate_record(NULL::public.asset_video, to_jsonb(av) || jsonb_build_object('assetId', to_jsonb(j.livephoto_id)))).* 
-				FROM public.asset_video as av
-				inner join joined as j on j.livephoto_id = av."assetId"
-				ON CONFLICT ("assetId") DO NOTHING
-				RETURNING 1),
-			--- insert into linked
-			insert_linked_asset as (insert into linked.asset (album_cluster,asset_cluster,owner_id,base_owner,id)
-				select album_cluster, asset_cluster, owner_id, base_owner, id from final_table
-				on conflict (id) do nothing
-				RETURNING 1),
-			insert_stack as (insert into public.stack (id,"primaryAssetId","ownerId")
-				with aaa as (select la.asset_cluster from final_table as ft
-					inner join public.stack as s on ft.stack_id = s.id
-					inner join linked.asset as la on s."primaryAssetId" = la.id
-					where ft.base_owner is true)
-				select ft.stack_id, coalesce(a.id,ft.id), ft.owner_id from final_table as ft
-				left join linked.asset as a on a.asset_cluster = (select asset_cluster from aaa) and ft.owner_id = a.owner_id
-				where ft.base_owner is false and ft.stack_id is not null
-				on conflict (id) do update set "primaryAssetId" = EXCLUDED."primaryAssetId"
-				RETURNING 1),
-			insert_linked_stack as (insert into linked.stack (stack_cluster,owner_id,base_owner,id)
-				select asset_cluster, owner_id, base_owner, stack_id from final_table
-				where stack_id is not null
-				on conflict (id) do nothing
-				RETURNING 1),
-			update_stack_asset as (update public.asset as a 
-				set "stackId" = ft.stack_id
-				from final_table as ft
-				where a.id = ft.id and ft.base_owner is false
-				RETURNING 1),
-			insert_album_asset as (INSERT INTO public.album_asset ("albumId","assetId")
-				select sa.id, ft.id from linked.shared_album as sa
-				inner join final_table as ft using(owner_id)
-				where ft.base_owner is false and sa.shared_album_cluster = a_shared_album_cluster and sa.id is not null
-				on conflict ("albumId","assetId") do nothing
-				RETURNING 1),
-			joined_asset_edit as (SELECT 
-				uuid_generate_v4() as new_id,
-				n.id as asset_id,
-			    to_jsonb(t) AS data
-			    FROM final_table m
-			    left JOIN public.asset_edit t ON t."assetId" = m.id
-			    left JOIN final_table n ON m.asset_cluster = n.asset_cluster
-				left join final_table lp on lp.owner_id = n.owner_id
-			    where m.base_owner is true and n.base_owner is false and t.id is not null),
-			insert_asset_edit as (INSERT INTO public.asset_edit
-				SELECT (jsonb_populate_record(NULL::public.asset_edit, data || jsonb_build_object('id', to_jsonb(new_id),
-										'assetId', to_jsonb(asset_id)))).* FROM joined_asset_edit
-				ON conflict ("assetId","sequence") do nothing
-				RETURNING 1)
-			--- insert new tag_asset
-			INSERT INTO public.tag_asset ("assetId","tagId")
-			with base as (select lt.tag_cluster from final_table as ft
-				left join public.user as u on ft.owner_id = u.id
-				left join linked.tag as lt on ft.owner_id = lt.owner_id and u.name = lt.value
-				where ft.base_owner is true )
-			select ft.id, t.id from final_table as ft
-			left join linked.tag as t on t.tag_cluster in (select tag_cluster from base) and ft.owner_id = t.owner_id
-			where t.id is not null
-			union all
-			select ft.id,al.tag_id from final_table as ft
-			left join linked.album al using (album_cluster,owner_id)
-			on conflict ("assetId","tagId") do nothing;
-		END IF;
+	select album_cluster into a_album_cluster from linked.album where tag_id = new."tagId";
+	IF FOUND THEN
+		perform linked.clone_asset(new."assetId",a_album_cluster);
 	END IF;
-    RETURN NULL;
+	RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -964,42 +1303,42 @@ execute function linked.link_new_asset();
 
 ---- create new link to files
 
+-- Dependent rows are copied only when the original asset is linked.
+
 CREATE OR REPLACE FUNCTION linked.link_new_asset_file()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF new.base_owner is true THEN
-		with base as (select la.asset_cluster, uuid_generate_v4() as files_cluster, la.owner_id, la.base_owner, 
-				la.id as asset_id, af.id from public.asset_file as af
-			inner join linked.asset as la on af."assetId" = la.id
-			where af."assetId" = new.id),
-		final_asset_file as (
-			select asset_cluster, files_cluster, owner_id, base_owner, asset_id, id from base
-			union all
-			select b.asset_cluster, b.files_cluster, ls.owner_id, false, ls.id, uuid_generate_v4() from base as b
-			left join linked.asset as ls using (asset_cluster)
-			where ls.base_owner is false),
-		--- insert into main
-		joined AS (SELECT
-			n.id as new_id,
-			n.owner_id,
-			n.asset_id,
-			to_jsonb(t) AS data
-			FROM final_asset_file m
-			left JOIN public.asset_file t ON t.id = m.id
-			left JOIN final_asset_file n ON m.asset_cluster = n.asset_cluster and m.files_cluster = n.files_cluster
-			where m.base_owner is true and n.base_owner is false),
-		insert_asset_file as (
-			INSERT INTO public.asset_file
-			SELECT (jsonb_populate_record(NULL::public.asset_file, data || jsonb_build_object('id', to_jsonb(new_id),
-		  								'ownerId', to_jsonb(owner_id),
-		  								'assetId', to_jsonb(asset_id)))).* FROM joined
-			ON CONFLICT (id) DO NOTHING
-			RETURNING 1)
-		--- insert into linked.asset_file
-		insert into linked.asset_file (asset_cluster,files_cluster,owner_id,base_owner,asset_id,id)
-		select asset_cluster, files_cluster, owner_id, base_owner, asset_id, id from final_asset_file
-		on conflict (id) do nothing;
-    END IF;
+	with base as (select la.asset_cluster, uuid_generate_v4() as files_cluster, la.owner_id, la.base_owner,
+			la.id as asset_id, af.id from public.asset_file as af
+		inner join linked.asset as la on af."assetId" = la.id
+		where af."assetId" = new.id),
+	final_asset_file as (
+		select asset_cluster, files_cluster, owner_id, base_owner, asset_id, id from base
+		union all
+		select b.asset_cluster, b.files_cluster, ls.owner_id, false, ls.id, uuid_generate_v4() from base as b
+		left join linked.asset as ls using (asset_cluster)
+		where ls.base_owner is false),
+	--- insert into main
+	joined AS (SELECT
+		n.id as new_id,
+		n.owner_id,
+		n.asset_id,
+		to_jsonb(t) AS data
+		FROM final_asset_file m
+		left JOIN public.asset_file t ON t.id = m.id
+		left JOIN final_asset_file n ON m.asset_cluster = n.asset_cluster and m.files_cluster = n.files_cluster
+		where m.base_owner is true and n.base_owner is false),
+	insert_asset_file as (
+		INSERT INTO public.asset_file
+		SELECT (jsonb_populate_record(NULL::public.asset_file, data || jsonb_build_object('id', to_jsonb(new_id),
+									'ownerId', to_jsonb(owner_id),
+									'assetId', to_jsonb(asset_id)))).* FROM joined
+		ON CONFLICT (id) DO NOTHING
+		RETURNING 1)
+	--- insert into linked.asset_file
+	insert into linked.asset_file (asset_cluster,files_cluster,owner_id,base_owner,asset_id,id)
+	select asset_cluster, files_cluster, owner_id, base_owner, asset_id, id from final_asset_file
+	on conflict (id) do nothing;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1008,7 +1347,7 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_link_new_asset_file after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.link_new_asset_file();
 
 ---- create new face to asset
@@ -1017,9 +1356,9 @@ CREATE OR REPLACE FUNCTION linked.insert_linked_asset_face()
 RETURNS trigger
 AS $$
 BEGIN
-	IF exists (select 1 from public.asset_face where "assetId" = new.id) and new.base_owner is true THEN
+	IF exists (select 1 from public.asset_face where "assetId" = new.id) THEN
 		with base as (select la.asset_cluster, uuid_generate_v4() as face_cluster, la.owner_id, la.base_owner, 
-				la.id as asset_id, af."personId" as person_id, af.id
+				la.id as asset_id, af."personGroupId" as person_id, af.id
 			from linked.asset as la
 			left join public.asset_face as af on la.id = af."assetId"
 			where la.id = new.id),
@@ -1048,15 +1387,9 @@ BEGIN
 			where m.base_owner is true and n.base_owner is false),
 		insert_asset_face as (INSERT INTO public.asset_face
 			SELECT (jsonb_populate_record(NULL::public.asset_face, data || jsonb_build_object('id', to_jsonb(new_id),
-											'personId', to_jsonb(person_id),
+											'personGroupId', to_jsonb(person_id),
 			  								'assetId', to_jsonb(asset_id)))).* FROM joined
 			ON CONFLICT (id) DO NOTHING
-			RETURNING 1),
-		--- update faces
-		update_asset_face as (update linked.asset_face as af
-			set id = af.id
-			FROM final_asset_face as faf
-			where af.id = faf.id
 			RETURNING 1)
 		--- face search
 		INSERT INTO public.face_search ("faceId", embedding)
@@ -1075,7 +1408,7 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_insert_linked_asset_face after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.insert_linked_asset_face();
 
 ---- create new asset metadata
@@ -1083,18 +1416,12 @@ execute function linked.insert_linked_asset_face();
 CREATE OR REPLACE FUNCTION linked.link_new_asset_exif()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF new.base_owner is true THEN
-		WITH joined AS (SELECT
-		    n.id as new_id,
-		    to_jsonb(t) AS data
-		  	FROM linked.asset m
-		  	left JOIN public.asset_exif t ON t."assetId" = m.id
-		  	left JOIN linked.asset n ON m.asset_cluster = n.asset_cluster
-		  	where m.base_owner is true and n.base_owner is false and m.id = new.id)
-		INSERT INTO public.asset_exif
-		SELECT (jsonb_populate_record(NULL::public.asset_exif, data || jsonb_build_object('assetId', to_jsonb(new_id)))).* FROM joined
-		ON CONFLICT ("assetId") DO NOTHING;
-	END IF;
+	INSERT INTO public.asset_exif
+	SELECT (jsonb_populate_record(NULL::public.asset_exif, to_jsonb(ae) || jsonb_build_object('assetId',la.id))).*
+	from public.asset_exif as ae
+	join linked.asset as la on la.asset_cluster = new.asset_cluster
+	where ae."assetId" = new.id and la.base_owner is false
+	ON CONFLICT ("assetId") DO NOTHING;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1103,7 +1430,7 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_link_new_asset_exif after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.link_new_asset_exif();
 
 ---- create new smart search
@@ -1111,15 +1438,12 @@ execute function linked.link_new_asset_exif();
 CREATE OR REPLACE FUNCTION linked.link_new_smart_search()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF new.base_owner is true THEN
-		INSERT INTO public.smart_search ("assetId",embedding)
-		SELECT n.id, t.embedding
-		FROM linked.asset m
-		inner JOIN public.smart_search t ON t."assetId" = m.id
-		inner JOIN linked.asset n ON m.asset_cluster = n.asset_cluster
-		where m.base_owner is true and n.base_owner is false and m.id = new.id
-		ON CONFLICT ("assetId") DO NOTHING;
-	END IF;
+	INSERT INTO public.smart_search ("assetId",embedding)
+	SELECT n.id, t.embedding
+	FROM public.smart_search as t
+	join linked.asset as n on n.asset_cluster = new.asset_cluster
+	where t."assetId" = new.id and n.base_owner is false
+	ON CONFLICT ("assetId") DO NOTHING;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1128,7 +1452,7 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_link_new_smart_search after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.link_new_smart_search();
 
 ---- create new asset ocr
@@ -1136,20 +1460,18 @@ execute function linked.link_new_smart_search();
 CREATE OR REPLACE FUNCTION linked.link_new_asset_ocr()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF new.base_owner is true THEN
-		WITH joined AS (SELECT
-		    n.id as new_id,
-			uuid_generate_v4() as generated_id,
-		    to_jsonb(t) AS data
-		  	FROM linked.asset m
-		  	inner JOIN public.asset_ocr t ON t."assetId" = m.id
-		  	inner JOIN linked.asset n ON m.asset_cluster = n.asset_cluster
-		  	where m.base_owner is true and n.base_owner is false and m.id = new.id)
-		INSERT INTO public.asset_ocr
-		SELECT (jsonb_populate_record(NULL::public.asset_ocr, data || jsonb_build_object('assetId', 
-			to_jsonb(new_id), 'id', to_jsonb(generated_id)))).* FROM joined
-		ON CONFLICT (id) DO NOTHING;
-	END IF;
+	WITH joined AS (SELECT
+	    n.id as new_id,
+		uuid_generate_v4() as generated_id,
+	    to_jsonb(t) AS data
+		FROM linked.asset m
+		inner JOIN public.asset_ocr t ON t."assetId" = m.id
+		inner JOIN linked.asset n ON m.asset_cluster = n.asset_cluster
+		where m.base_owner is true and n.base_owner is false and m.id = new.id)
+	INSERT INTO public.asset_ocr
+	SELECT (jsonb_populate_record(NULL::public.asset_ocr, data || jsonb_build_object('assetId',
+		to_jsonb(new_id), 'id', to_jsonb(generated_id)))).* FROM joined
+	ON CONFLICT (id) DO NOTHING;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1158,7 +1480,7 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_link_new_asset_ocr after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.link_new_asset_ocr();
 
 ---- create new ocr search
@@ -1166,15 +1488,12 @@ execute function linked.link_new_asset_ocr();
 CREATE OR REPLACE FUNCTION linked.link_new_ocr_search()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF new.base_owner is true THEN
-		INSERT INTO public.ocr_search ("assetId","text")
-		SELECT n.id, t."text"
-		FROM linked.asset m
-		inner JOIN public.ocr_search t ON t."assetId" = m.id
-		inner JOIN linked.asset n ON m.asset_cluster = n.asset_cluster
-		where m.base_owner is true and n.base_owner is false and m.id = new.id
-		ON CONFLICT ("assetId") DO NOTHING;
-	END IF;
+	INSERT INTO public.ocr_search ("assetId","text")
+	SELECT n.id, t."text"
+	FROM public.ocr_search as t
+	join linked.asset as n on n.asset_cluster = new.asset_cluster
+	where t."assetId" = new.id and n.base_owner is false
+	ON CONFLICT ("assetId") DO NOTHING;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1183,5 +1502,62 @@ $$ LANGUAGE plpgsql;
 
 create OR REPLACE trigger trigger_link_new_ocr_search after insert
 on linked.asset for each row
-WHEN (pg_trigger_depth() = 1)
+WHEN (pg_trigger_depth() = 1 and new.base_owner is true)
 execute function linked.link_new_ocr_search();
+
+---- keep separate Immich cluster groups for linked users
+
+CREATE OR REPLACE FUNCTION linked.check_cluster_group()
+RETURNS TRIGGER AS $$
+DECLARE
+	old_cluster uuid;
+	member_id uuid;
+BEGIN
+	IF TG_TABLE_NAME = 'cluster_group_request' THEN
+		member_id := new."userId";
+	ELSE
+		old_cluster := old."clusterGroupId";
+		IF TG_TABLE_NAME = 'user' THEN
+			member_id := new.id;
+		END IF;
+	END IF;
+	IF EXISTS (
+		select 1 from linked.album as la
+		join public."user" as u on u.id = la.owner_id
+		where u.id = member_id or u."clusterGroupId" in (old_cluster,new."clusterGroupId")
+	) THEN
+		RAISE EXCEPTION 'Immich cluster groups must stay separate for linked asset users';
+	END IF;
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+---- block cluster group invitations for linked users
+
+create OR REPLACE trigger trigger_check_cluster_group before insert or update
+on public.cluster_group_request for each row execute function linked.check_cluster_group();
+
+---- block person group moves involving linked users
+
+-- Immich 3.4.2 moves person groups before updating the user's membership.
+create OR REPLACE trigger trigger_check_cluster_group before update of "clusterGroupId"
+on public.person_group for each row
+WHEN (old."clusterGroupId" is distinct from new."clusterGroupId")
+execute function linked.check_cluster_group();
+
+---- block cluster group membership changes involving linked users
+
+create OR REPLACE trigger trigger_check_cluster_group before update of "clusterGroupId"
+on public."user" for each row
+WHEN (old."clusterGroupId" is distinct from new."clusterGroupId")
+execute function linked.check_cluster_group();
+
+-- Older releases could leave Live Photo motion copies when locking the still.
+DO $$
+BEGIN
+	perform linked.remove_asset_copies(pa.id,null,null)
+	from public.asset as pa join linked.asset as la on la.id = pa.id
+	where pa.visibility = 'locked' and la.base_owner is true;
+END $$;
+
+COMMIT;
